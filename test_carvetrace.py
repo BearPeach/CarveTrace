@@ -6,7 +6,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import carvetrace
 import demo
 
 
@@ -93,6 +95,69 @@ class CarvingTests(unittest.TestCase):
         result = self.invoke()
         self.assertEqual(result["recovered"], [])
         self.assertEqual([r["start"] for r in result["rejected"]], [0])
+
+    def test_headers_across_windows_and_adjacent_files(self):
+        window = carvetrace.WINDOW
+        png = demo.make_png(44)
+        jpeg = demo.PROGRESSIVE
+        offsets = [window - 1, 2 * window - 2, 2 * window - 2 + len(jpeg)]
+        with self.source.open("wb") as stream:
+            for offset, content in zip(offsets, [png, jpeg, png]):
+                stream.seek(offset)
+                stream.write(content)
+        result = self.invoke()
+        rows = result["recovered"]
+        self.assertEqual([row["start"] for row in rows], offsets)
+        self.assertEqual([row["encoding"] for row in rows],
+                         ["non-interlaced", "progressive", "non-interlaced"])
+        self.assertEqual([(row["width"], row["height"]) for row in rows],
+                         [(12, 8), (16, 16), (12, 8)])
+        self.assertEqual(rows[2]["duplicate_of"], rows[0]["file"])
+
+    def test_large_parent_skips_embedded_headers_across_windows(self):
+        png = demo.make_png(16)
+        padding = b"A" * (carvetrace.WINDOW * 2)
+        blob = demo.chunk(b"teSt", padding + demo.BASELINE)
+        parent = png[:33] + blob + png[33:]
+        self.source.write_bytes(parent + demo.BASELINE)
+        result = self.invoke()
+        self.assertEqual([r["start"] for r in result["recovered"]], [0, len(parent)])
+        self.assertEqual(result["rejected"], [])
+
+    def test_valid_crc_invalid_stream_then_valid_file(self):
+        bad = demo.make_png(44)[:33] + demo.chunk(b"IDAT", b"not a zlib stream") + demo.PNG_END
+        self.source.write_bytes(bad + demo.BASELINE)
+        result = self.invoke()
+        self.assertEqual(result["rejected"],
+                         [{"start": 0, "format": "PNG", "reason": "invalid PNG IDAT zlib stream"}])
+        self.assertEqual([row["start"] for row in result["recovered"]], [74])
+
+    def test_known_hashes_retain_every_copy(self):
+        png = demo.make_png(1)
+        self.source.write_bytes(png + demo.BASELINE + png)
+        known = self.root / "known.txt"
+        known.write_text("# verified reference\n" + demo.sha(png).upper() + "\n" + demo.sha(png),
+                         encoding="utf-8-sig")
+        result = self.invoke("--known-hashes", known)
+        self.assertEqual(result["known_hashes"]["unique_count"], 1)
+        self.assertEqual(result["known_hashes"]["sha256"], demo.sha(known.read_bytes()))
+        rows = result["recovered"]
+        self.assertEqual([r["known_match"] for r in rows], [True, False, True])
+        self.assertEqual([r["duplicate_of"] for r in rows], [None, None, rows[0]["file"]])
+
+    def test_bad_reference_list_does_not_create_output(self):
+        self.source.write_bytes(demo.BASELINE)
+        known = self.root / "known.txt"
+        known.write_text("a" * 63 + "z")
+        self.invoke("--known-hashes", known, success=False)
+        self.assertFalse(self.output.exists())
+
+    def test_input_hash_change_prevents_manifest_publication(self):
+        self.source.write_bytes(demo.BASELINE)
+        with patch.object(carvetrace, "source_hash", side_effect=["a" * 64, "b" * 64]):
+            with self.assertRaisesRegex(ValueError, "evidence changed"):
+                carvetrace.carve(self.source, self.output)
+        self.assertFalse((self.output / "manifest.json").exists())
 
 
 if __name__ == "__main__":

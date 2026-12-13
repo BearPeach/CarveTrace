@@ -1,7 +1,6 @@
 """Recover contiguous PNG and JPEG byte ranges from a stable raw image."""
 
 import argparse
-import contextlib
 import hashlib
 import json
 import mmap
@@ -13,14 +12,16 @@ import struct
 import sys
 import zlib
 
+from png_validation import PNGValidationError, PNGValidator
 
-VERSION = "1.0"
+
+VERSION = "2.0"
 PNG = b"\x89PNG\r\n\x1a\n"
 JPEG = b"\xff\xd8\xff"
-SIGNATURE = re.compile(re.escape(PNG) + b"|" + re.escape(JPEG))
 PNG_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8),
               4: (8, 16), 6: (8, 16)}
 MIB = 1024 * 1024
+WINDOW = 4 * MIB
 
 
 class InvalidImage(ValueError):
@@ -32,7 +33,7 @@ def require(test, message):
         raise InvalidImage(message)
 
 
-def png_end(data, start, limit):
+def png_end(data, start, limit, metadata=None):
     pos = start + len(PNG)
     color = depth = None
     palette = idat = after_idat = False
@@ -58,6 +59,10 @@ def png_end(data, start, limit):
             require(0 < width < 2**31 and 0 < height < 2**31, "invalid PNG dimensions")
             require(depth in PNG_DEPTHS.get(color, ()), "invalid PNG color type or depth")
             require((comp, filt) == (0, 0) and interlace in (0, 1), "invalid PNG IHDR method")
+            validator = PNGValidator(width, height, depth, color, interlace)
+            if metadata is not None:
+                metadata.update(width=width, height=height,
+                                encoding="Adam7" if interlace else "non-interlaced")
         elif kind == b"PLTE":
             require(not palette and not idat and color not in (0, 4), "unexpected PNG palette")
             require(0 < size <= 768 and size % 3 == 0, "invalid PNG palette size")
@@ -67,8 +72,11 @@ def png_end(data, start, limit):
             require(not after_idat and (color != 3 or palette), "invalid PNG IDAT ordering")
             idat = True
             payload_bytes += size
+            with memoryview(data)[body:crc_pos] as payload:
+                validator.feed(payload)
         elif kind == b"IEND":
             require(size == 0 and payload_bytes > 0, "invalid IEND or missing PNG image data")
+            validator.finish()
             return end
         else:
             require(97 <= kind[0] <= 122, "unexpected critical PNG chunk")
@@ -155,7 +163,7 @@ def entropy_end(data, pos, limit):
         pos += 1
 
 
-def jpeg_end(data, start, limit):
+def jpeg_end(data, start, limit, metadata=None):
     pos = start + 2  # Skip SOI
     frame = None
     components = {}
@@ -178,6 +186,10 @@ def jpeg_end(data, start, limit):
             require(frame is None, "multiple JPEG frames")
             components = jpeg_frame(data, body, end, marker)
             frame = marker
+            if metadata is not None:
+                height, width = struct.unpack_from(">HH", data, body + 1)
+                mode = {0xC0: "baseline", 0xC1: "extended sequential", 0xC2: "progressive"}
+                metadata.update(width=width, height=height, encoding=mode[marker])
         elif marker == 0xDA:
             scanned.update(jpeg_scan(data, body, end, components, frame, quant, huffman))
             end = entropy_end(data, end, limit)
@@ -191,48 +203,100 @@ def jpeg_end(data, start, limit):
         pos = end
 
 
-def extract(data, output, max_bytes):
-    recovered, rejected = [], []
-    pos = 0
-    while match := SIGNATURE.search(data, pos):
-        start = match.start()
-        limit = min(len(data), start + max_bytes)
-        if match.group() == PNG:
-            fmt, suffix, parser = "PNG", "png", png_end
-        else:
-            fmt, suffix, parser = "JPEG", "jpg", jpeg_end
-        try:
-            end = parser(data, start, limit)
-        except InvalidImage as error:
-            rejected.append({"format": fmt, "start": start, "reason": str(error)})
-            pos = start + 1
+def read_known_hashes(path):
+    """One SHA-256 per line. Keep the source digest for subsequent attribution."""
+    if path is None:
+        return set(), None
+    hashes = set()
+    content = path.read_bytes()
+    for index, line in enumerate(content.decode("utf-8-sig").splitlines(), 1):
+        digest = line.strip().lower()
+        if not digest or digest.startswith("#"):
             continue
-        name = f"{start:016x}.{suffix}"
-        with memoryview(data)[start:end] as content, (output / name).open("xb") as stream:
-            stream.write(content)
-            digest = hashlib.sha256(content).hexdigest()
-        recovered.append({"format": fmt, "start": start, "end_exclusive": end,
-                          "size": end - start, "sha256": digest, "file": name})
-        pos = end
+        if not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError(f"invalid SHA-256 on line {index} of {path}")
+        hashes.add(digest)
+    return hashes, {"name": path.name, "sha256": hashlib.sha256(content).hexdigest(),
+                    "unique_count": len(hashes)}
+
+
+def find_start(data, signature, pos, stop):
+    # A signature may straddle the window edge. Assign it to its first byte.
+    index = data.find(signature, pos, stop + len(signature) - 1)
+    return stop if index < 0 else index
+
+
+def extract(source, size, output, max_bytes, known):
+    recovered, rejected = [], []
+    first_file = {}
+    cursor = 0
+    while cursor < size:
+        base = cursor // WINDOW * WINDOW
+        length = min(size - base, WINDOW + max_bytes)
+        # Search only the first window, but allow candidates to extend beyond it.
+        with mmap.mmap(source.fileno(), length, access=mmap.ACCESS_READ, offset=base) as data:
+            pos = cursor - base
+            stop = min(length, WINDOW)
+            next_png = next_jpeg = -1
+            while pos < stop:
+                # Cache the farther hit, including "not found", across iterations.
+                if next_png < pos:
+                    next_png = find_start(data, PNG, pos, stop)
+                if next_jpeg < pos:
+                    next_jpeg = find_start(data, JPEG, pos, stop)
+                start = min(next_png, next_jpeg)
+                if start == stop:
+                    pos = stop
+                    break
+                if start == next_png:
+                    fmt, suffix, parser = "PNG", "png", png_end
+                else:
+                    fmt, suffix, parser = "JPEG", "jpg", jpeg_end
+                absolute = base + start
+                metadata = {}
+                try:
+                    end = parser(data, start, min(length, start + max_bytes), metadata)
+                except (InvalidImage, PNGValidationError) as error:
+                    rejected.append({"format": fmt, "start": absolute, "reason": str(error)})
+                    pos = start + 1
+                    continue
+                name = f"{absolute:016x}.{suffix}"
+                with memoryview(data)[start:end] as content, (output / name).open("xb") as stream:
+                    stream.write(content)
+                    digest = hashlib.sha256(content).hexdigest()
+                recovered.append({"format": fmt, "start": absolute, "end_exclusive": base + end,
+                                  "size": end - start, "sha256": digest, "file": name,
+                                  "known_match": digest in known, "duplicate_of": first_file.get(digest),
+                                  **metadata})
+                first_file.setdefault(digest, name)
+                pos = end
+            cursor = base + pos
     return recovered, rejected
 
 
-def carve(image, output, max_mib):
+def source_hash(source):
+    source.seek(0)
+    return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def carve(image, output, max_mib=64, known_hashes=None):
+    if max_mib <= 0:
+        raise ValueError("--max-mib must be positive")
+    known, hash_list = read_known_hashes(known_hashes)
     with image.open("rb") as source:
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("the evidence must be a regular file")
         output.mkdir(parents=True, exist_ok=False)
-        mapping = (mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ)
-                   if info.st_size else contextlib.nullcontext(b""))
-        with mapping as data:
-            before = hashlib.sha256(data).hexdigest()
-            recovered, rejected = extract(data, output, max_mib * MIB)
-            after = hashlib.sha256(data).hexdigest()
-            if before != after or os.fstat(source.fileno()).st_size != info.st_size:
-                raise ValueError("evidence changed during recovery; discard this output")
+        before = source_hash(source)
+        recovered, rejected = extract(source, info.st_size, output, max_mib * MIB, known)
+        after = source_hash(source)
+        final = os.fstat(source.fileno())
+        if before != after or (final.st_size, final.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+            raise ValueError("evidence changed during recovery; discard this output")
     manifest = {
         "tool": "CarveTrace", "version": VERSION, "max_mib": max_mib,
+        "known_hashes": hash_list, "window_bytes": WINDOW,
         "evidence": {"name": image.name, "size": info.st_size, "sha256": before},
         "recovered": recovered, "rejected": rejected,
     }
@@ -251,16 +315,20 @@ def main():
     cli.add_argument("output", type=Path, help="new output directory")
     cli.add_argument("--max-mib", type=int, default=64,
                      help="maximum bytes examined per candidate, in MiB (default 64)")
+    cli.add_argument("--known-hashes", type=Path,
+                     help="UTF-8 list with one known SHA-256 per line; retain all matches")
     cli.add_argument("--version", action="version", version=f"CarveTrace {VERSION}")
     args = cli.parse_args()
     if args.max_mib <= 0:
         cli.error("--max-mib must be positive")
     try:
-        result = carve(args.image, args.output, args.max_mib)
+        result = carve(args.image, args.output, args.max_mib, args.known_hashes)
     except (OSError, ValueError, OverflowError) as err:
         print(f"CarveTrace: {err}", file=sys.stderr)
         return 1
     print(f"Recovered {len(result['recovered'])}, rejected {len(result['rejected'])}.")
+    print(f"Known matches: {sum(row['known_match'] for row in result['recovered'])}. "
+          f"Duplicate copies: {sum(row['duplicate_of'] is not None for row in result['recovered'])}.")
     print(args.output / "manifest.json")
     return 0
 
