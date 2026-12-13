@@ -24,7 +24,7 @@ class CarvingTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(Path(__file__).with_name("carvetrace.py")),
              str(self.source), str(self.output), *options],
-            capture_output=True, text=True,
+            capture_output=True,
         )
         if not success:
             self.assertNotEqual(result.returncode, 0)
